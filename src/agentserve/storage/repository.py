@@ -294,7 +294,7 @@ class TaskRepository:
                 offset_seconds=terminal["offset_seconds"],
             )
 
-    async def fail(self, task_id: str, code: str, detail: str) -> None:
+    async def fail(self, task_id: str, code: str, detail: str, *, memory_timing: dict | None = None) -> None:
         async with self.transaction() as conn:
             changed = await conn.execute(
                 """UPDATE tasks SET status='FAILED',version=version+1,
@@ -302,7 +302,10 @@ class TaskRepository:
                 (time.time(), json.dumps({"code": code, "detail": detail}), task_id),
             )
             if changed.rowcount == 1:
-                await self._event(conn, task_id, "TASK_FAILED", {"code": code, "detail": detail})
+                payload = {"code": code, "detail": detail}
+                if memory_timing is not None:
+                    payload["memory_timing"] = memory_timing
+                await self._event(conn, task_id, "TASK_FAILED", payload)
 
     async def cancel(self, task_id: str) -> tuple[str, bool]:
         async with self.transaction() as conn:
@@ -332,15 +335,18 @@ class TaskRepository:
             )
         return "CANCELLED", True
 
-    async def record_execution_stopped(self, task_id: str) -> None:
+    async def record_execution_stopped(self, task_id: str, memory_timing: dict | None = None) -> None:
         async with self.transaction() as conn:
             rows = await conn.execute_fetchall(
                 "SELECT status FROM tasks WHERE task_id=?", (task_id,)
             )
             if rows and rows[0]["status"] == "CANCELLED":
                 await self._interrupt_attempts(conn, task_id)
+                payload = {"gpu_generation_stopped": None}
+                if memory_timing is not None:
+                    payload["memory_timing"] = memory_timing
                 await self._event(
-                    conn, task_id, "APPLICATION_EXECUTION_STOPPED", {"gpu_generation_stopped": None}
+                    conn, task_id, "APPLICATION_EXECUTION_STOPPED", payload
                 )
 
     async def _interrupt_attempts(self, conn, task_id: str) -> None:

@@ -133,9 +133,12 @@ async def run_sessions(endpoint, conversations, gold, settings, output):
                 sid = response.json()["session_id"]
                 history = []
                 for turn in conv["turns"]:
+                    body = {"database_id": db, "session_id": sid, "question": turn["question"]}
+                    if "answer_mode" in turn:
+                        body["answer_mode"] = turn["answer_mode"]
                     response = await client.post(
                         "/tasks",
-                        json={"database_id": db, "session_id": sid, "question": turn["question"]},
+                        json=body,
                         headers={"Idempotency-Key": turn["id"]},
                     )
                     response.raise_for_status()

@@ -88,6 +88,16 @@ def order_question_parts(question):
     return command, name, selector, body
 
 
+def exact_order_reference(question):
+    command, name, selector, _ = order_question_parts(question)
+    if command not in {"继续", "恢复", "回到", "沿用", "修改", "纠正"} or not name or not selector:
+        return None
+    if re.findall(r'[“「"]([^”」"]+)[”」"]', question) != [name]:
+        return None
+    version = selector["explicit"] or ("original" if selector["original"] else "latest")
+    return command, name, version
+
+
 def complete_order_question(question):
     _, _, _, body = order_question_parts(question)
     body = KEEP_CLAUSE.sub("", body)

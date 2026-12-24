@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agentserve.domain.models import AgentError
 from agentserve.memory.models import ContextPack, EncodedMemory, EntryDraft
+from agentserve.memory_timing import phase
 
 
 class StateChange(BaseModel):
@@ -175,6 +176,43 @@ def build_state(intent, entries, active_name, question, turn_no, accepted_at, co
     return state, target
 
 
+def _structured_history(state):
+    return state.get("complete_order_intent") and len(state["modification_questions"]) >= 8
+
+
+def _planner_messages(question, entries, active_name, accepted_at, project, reference=None):
+    with phase("planner_assembly"):
+        catalogue = [
+            {"name": e["state"]["name"], "version_id": e["state"]["version_id"],
+             "turn_no": e["turn_no"],
+             "changed_fields": [c["field"] for c in e["state"].get("changed_fields", [])]}
+            for e in entries
+        ]
+        mentioned = {e["state"]["name"] for e in entries if e["state"]["name"] in question}
+        relevant = [e["state"] for e in entries if e["state"]["name"] in (mentioned or {active_name})][-4:]
+        if reference is not None:
+            relevant = [reference]
+        if project:
+            relevant = [
+                {k: v for k, v in state.items() if k not in {"original_question", "modification_questions"}}
+                if _structured_history(state) else state
+                for state in relevant
+            ]
+        payload = {
+            "question": question, "active_name": active_name, "catalogue": catalogue,
+            "relevant_states": relevant,
+            "accepted_at": datetime.fromtimestamp(accepted_at, ZoneInfo("Asia/Shanghai")).isoformat(),
+        }
+        if reference is not None:
+            payload["resolved_reference"] = {
+                "name": reference["name"], "version_id": reference["version_id"],
+            }
+        return [
+            {"role": "system", "content": STATE_PROMPT},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+
+
 def window_order_plan(question, inputs):
     """Reconstruct only complete chains grounded in the bounded visible window."""
     from agentserve.memory.state_rules import complete_order_question, order_intent
@@ -225,7 +263,7 @@ class StatePolicy:
         self.on_demand = on_demand
         self.version += "-on-demand" if on_demand else "-always"
 
-    async def prepare(self, task, inputs, generate, resources, settings, deadline):
+    async def prepare(self, task, inputs, generate, resources, settings, deadline, *, fallback_inputs=None):
         if self.on_demand and task.database_id not in {"business_orders_v1", "demo_orders"}:
             from agentserve.memory.policy import pack_context
 
@@ -258,7 +296,8 @@ class StatePolicy:
                 from agentserve.memory.state_rules import complete_order_question, order_intent
 
                 try:
-                    parsed = order_intent(task.question, [], inputs["accepted_at"])
+                    with phase("rule_parse"):
+                        parsed = order_intent(task.question, [], inputs["accepted_at"])
                 except ValueError as error:
                     raise AgentError(
                         "MEMORY_CONTEXT_REQUIRED", "日期无效，请明确有效的日历日期。"
@@ -270,10 +309,11 @@ class StatePolicy:
                         {c.field for c in parsed.changes if c.operation == "delete"}
                     )
                     state["complete_order_intent"] = complete_order_question(task.question)
-            text = json.dumps(
-                {"resolved_query_state": state, "current_question": task.question},
-                ensure_ascii=False,
-            )
+            with phase("pack_assembly"):
+                text = json.dumps(
+                    {"resolved_query_state": state, "current_question": task.question},
+                    ensure_ascii=False,
+                )
             count = await resources.count(text, deadline)
             if count > settings.context_tokens:
                 raise AgentError(
@@ -291,53 +331,54 @@ class StatePolicy:
             )
         entries = [e for e in inputs["entries"] if e.get("state")]
         active_name = entries[-1]["state"]["name"] if entries else None
-        catalogue = [
-            {
-                "name": e["state"]["name"],
-                "version_id": e["state"]["version_id"],
-                "turn_no": e["turn_no"],
-                "changed_fields": [c["field"] for c in e["state"].get("changed_fields", [])],
-            }
-            for e in entries
-        ]
-        mentioned = {e["state"]["name"] for e in entries if e["state"]["name"] in task.question}
-        relevant = [
-            e["state"] for e in entries if e["state"]["name"] in (mentioned or {active_name})
-        ][-4:]
-        # Catalogue contains identity only, not gold, future history or SQL observations.
-        messages = [
-            {"role": "system", "content": STATE_PROMPT},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "question": task.question,
-                        "active_name": active_name,
-                        "catalogue": catalogue,
-                        "relevant_states": relevant,
-                        "accepted_at": datetime.fromtimestamp(
-                            inputs["accepted_at"], ZoneInfo("Asia/Shanghai")
-                        ).isoformat(),
-                    },
-                    ensure_ascii=False,
-                ),
-            },
-        ]
+        project = settings.optimization == "projected_history"
+        messages = None
+        if settings.optimization in {"legacy", "bounded_reads"} and fallback_inputs is None:
+            messages = _planner_messages(task.question, entries, active_name, inputs["accepted_at"], False)
         deterministic = None
         if task.database_id in {"business_orders_v1", "demo_orders"}:
             from agentserve.memory.state_rules import complete_order_question, order_intent
 
             try:
-                deterministic = order_intent(task.question, entries, inputs["accepted_at"])
+                with phase("rule_parse"):
+                    deterministic = order_intent(task.question, entries, inputs["accepted_at"])
             except ValueError as error:
                 raise AgentError(
                     "MEMORY_CONTEXT_REQUIRED", "日期无效，请明确有效的日历日期。"
                 ) from error
+        bound_intent = None
         if deterministic is not None:
             intent = deterministic
             messages = []
         else:
+            if fallback_inputs is not None:
+                inputs = await fallback_inputs()
+                entries = [e for e in inputs["entries"] if e.get("state")]
+                active_name = entries[-1]["state"]["name"] if entries else None
+            reference = None
+            if project and task.database_id in {"business_orders_v1", "demo_orders"}:
+                from agentserve.memory.state_rules import exact_order_reference, order_question_parts
+
+                exact = exact_order_reference(task.question)
+                if exact:
+                    command, name, version = exact
+                    body = order_question_parts(task.question)[3]
+                    if not any(e["state"]["name"] != name and e["state"]["name"] in body for e in entries):
+                        matches = [entry["state"] for entry in entries if entry["state"]["name"] == name]
+                        if version not in {"original", "latest"}:
+                            matches = [state for state in matches if state["version_id"] == version]
+                        if not matches:
+                            raise AgentError("MEMORY_CONTEXT_REQUIRED", "本会话没有该分析或指定版本，请补充条件。")
+                        reference = matches[0] if version == "original" else matches[-1]
+                        bound_intent = {"action": "resume" if command in {"恢复", "回到"} else "refine",
+                                        "name": name, "version_id": reference["version_id"]}
+            if messages is None:
+                messages = _planner_messages(
+                    task.question, entries, active_name, inputs["accepted_at"], reference is not None, reference,
+                )
             intent = await generate(messages, StateIntent, "memory_plan")
+            if bound_intent is not None and intent.action != "clarify":
+                intent = intent.model_copy(update=bound_intent)
         for change in intent.changes:
             if not change.evidence or change.evidence not in task.question:
                 raise AgentError(
@@ -363,26 +404,36 @@ class StatePolicy:
             )
         ):
             intent.name = None
-        state, target = build_state(
-            intent,
-            entries,
-            active_name,
-            task.question,
-            inputs["cutoff_turn"] + 1,
-            inputs["accepted_at"],
-            deterministic is not None and complete_order_question(task.question),
-        )
-        text = json.dumps(
-            {
-                "resolved_query_state": state,
-                "current_question": task.question,
-                "state_rule": "Execute these complete conditions. Current explicit modifications win. "
+        with phase("state_resolve"):
+            state, target = build_state(
+                intent,
+                entries,
+                active_name,
+                task.question,
+                inputs["cutoff_turn"] + 1,
+                inputs["accepted_at"],
+                deterministic is not None and complete_order_question(task.question),
+            )
+        projected = (bound_intent is not None and target is not None and _structured_history(target["state"])
+                     and not state.get("removed_fields"))
+        with phase("pack_assembly"):
+            view = state
+            rule = (
+                "Execute these complete conditions. Current explicit modifications win. "
                 "The original_question and ordered modification_questions are verbatim user evidence. "
                 "Read them together for the complete request. Fields are extracted intent, not SQL. "
-                "No reconfirmation is required. Missing state fields are not implicit filters.",
-            },
-            ensure_ascii=False,
-        )
+                "No reconfirmation is required. Missing state fields are not implicit filters."
+            )
+            if projected:
+                view = {k: v for k, v in state.items() if k not in {"original_question", "modification_questions"}}
+                rule = (
+                    "Apply the effective fields and removed filters. Keep every restriction in the current question. "
+                    "Fields represent intent, not SQL. Do not ask to reconfirm explicit conditions."
+                )
+            text = json.dumps(
+                {"resolved_query_state": view, "current_question": task.question, "state_rule": rule},
+                ensure_ascii=False,
+            )
         count = await resources.count(text, deadline)
         if count > settings.context_tokens:
             raise AgentError("MEMORY_CONTEXT_LIMIT", "Required query state exceeds memory budget")
@@ -393,6 +444,10 @@ class StatePolicy:
             "can_execute": deterministic is not None,
             "resolution": "deterministic" if deterministic is not None else "model",
         }
+        if projected:
+            plan["model_view"] = "structured_history"
+        if bound_intent is not None:
+            plan["bound_reference"] = True
         return ContextPack(
             text,
             [target["entry_id"]] if target else [],

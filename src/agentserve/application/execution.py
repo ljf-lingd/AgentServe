@@ -23,8 +23,39 @@ _SESSION_COMPATIBLE_SQL_AGENT = {
         "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
     "9cc8f8928572c4405385f4d24e78d21ed7fec54dae90a29144290d2455c8472d":
         "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
-    "6a4fc4bae67338a60e9e41f9e6b07e780e24d13e8f0d230bc71cc055131c83b7":
+    "4eca958fc611d401e04cb92a84fb8d8662454ebc0923f6fba65337cd71488e19":
         "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
+    "ce0dd02454fa24a2bfb8f68b53544b65b6aaf49d5d6fb2c1161b69a6c89d6d9b":
+        "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
+    "cebb1533a7bd0f0f3e2c6c1e7c3dae898ddc019c234dfe97968c4e44c366d501":
+        "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
+    "355039e652f30fd7ef3362065a55969c4882ef903a69cf33142737e109f530b7":
+        "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
+    "f382ab0f58f06a1472837c831987a50fe86717c5dd8fb80a87b9212dbb5d4772":
+        "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
+}
+
+# V9 observations and candidate views preserve the durable state and snapshot
+# formats. Pending tasks still compare the exact implementation and option.
+_SESSION_COMPATIBLE_MEMORY_SOURCE = {
+    "4a27678b5e1d22fe4b1c1e9f68e0240638a00758d52e7e6287ee78610e7abd82":
+        "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
+    "82f781d582844052f37ad98a3c0035fda1f017865b2835d80714fdb02f32e14b":
+        "c3539336f5428f75d121ed516006b971ce1f9d3765c10fa7ea9a29085f6093ee",
+    "c5655895ac47dec6d48af4a989605321a6334030a8a02e123fe4fb905d902980":
+        "ad529ee56ad07f81256a753c5ed464240273352469fd452febadfdd7f2b9e518",
+    "b64f2816a4418315b45246cdd054e528e8f9291f9b3ccaef9d4a037dbbcfe4af":
+        "7c1aa520fd3a2e4af4a33659445b0acb67c9fa7094ad12b25487c64b5426f837",
+    "5f1160b18459a9cd11d9a76568e6d19d9f21cc732e35978626849e10483e16ea":
+        "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
+    "42f0a6d8235f212e221ff1d8b8d941b3242d66edac9ef4b88591366bfca616c2":
+        "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
+    "5dd0b4e83ce81b0c126f7488fb4d8a647007cd9b289750b8984a5f971e1b1976":
+        "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
+    "47fae77667e255cb434e7312309df895c0b7cf4dae231c93f1b4722285d3576a":
+        "c3539336f5428f75d121ed516006b971ce1f9d3765c10fa7ea9a29085f6093ee",
+    "db0e751e9acb45133ead870679a9c4b3e6929926ab7c81bebd51943f0ef2e4a4":
+        "732cf78f6fa7ec53d77942caf73236b3159aeec7fecea60e09efaa5c5d5374f3",
 }
 
 
@@ -94,12 +125,19 @@ def execution_snapshot(settings: Settings) -> dict:
     if settings.memory:
         snapshot["execution_identity"]["workflow_version"] = "sql-agent-memory-v2-repair-v1"
         memory_root = Path(__file__).resolve().parents[1] / "memory"
+        sources = {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(memory_root.glob("*.py"))
+        }
+        policy_sources = {
+            name: _SESSION_COMPATIBLE_MEMORY_SOURCE.get(value, value)
+            for name, value in sources.items()
+        }
+        if policy_sources != sources:
+            snapshot["execution_identity"]["memory_implementation_sha256"] = sources
         material = {
-            "settings": settings.memory.model_dump(mode="json"),
-            "source": {
-                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in sorted(memory_root.glob("*.py"))
-            },
+            "settings": settings.memory.model_dump(mode="json", exclude={"optimization"}),
+            "source": policy_sources,
         }
         sql_agent_sha256 = hashlib.sha256(
             (Path(__file__).resolve().parents[1] / "agents/sql.py").read_bytes()

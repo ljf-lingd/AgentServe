@@ -22,6 +22,7 @@ from agentserve.agents.sql_policy import intent_violations
 from agentserve.agents.sql_prompt import (
     CONCISE_ANSWER_PROMPT,
     FORMAT_REPAIR_PROMPT,
+    FUNCTION_GUIDED_VERSIONS,
     initial_messages,
 )
 from agentserve.config import Settings
@@ -51,6 +52,13 @@ class SQLAgent:
         database = self.settings.databases[task.database_id]
         schema = database.schema_path.read_text(encoding="utf-8")
         plan = (report.memory_context or {}).get("plan") or {}
+        metric_change = plan.get("retail_metric_change")
+        retail = plan.get("retail_recovery") or metric_change
+        if retail is not None and retail["sql"] is None:
+            await emit("RETAIL_SOURCE_UNRESOLVED", {"source_turn": retail["source_turn"]})
+            report.answer_source = "workbench"
+            report.answer = "要继续哪个国家的月度销售额查询？请补充国家，或说明要沿用的分析。"
+            return
         state = plan.get("state")
         context, city_aliases = workbench_context or ("", {})
         canonical = None
@@ -68,6 +76,8 @@ class SQLAgent:
             if v22 and order_database and state and state.get("complete_order_intent")
             else None
         )
+        if retail is not None:
+            compiled = retail["sql"]
         model_wording = workbench_context is not None and compiled is None
         explain = task.answer_mode == "explain" or model_wording
         business_question = task.question
@@ -80,6 +90,7 @@ class SQLAgent:
         if compiled is None and plan.get("resolution") == "window_order":
             state = None
         question = task.question
+        unrestricted_status = False
         if state and plan.get("route") != "explicit_independent":
             from agentserve.memory.state_rules import execution_question
 
@@ -90,9 +101,21 @@ class SQLAgent:
                 }}
             question = execution_question(
                 execution_state,
-                include_source=not compiled if v22 else plan.get("resolution") != "deterministic",
+                include_source=(
+                    not compiled and plan.get("model_view") != "structured_history"
+                    if v22 else plan.get("resolution") != "deterministic"
+                ),
                 current_question=task.question if v22 and not compiled else None,
             )
+            unrestricted_status = (
+                plan.get("bound_reference")
+                and "status" in state.get("removed_fields", [])
+                and state["fields"].get("metric", {}).get("value") == "订单笔数"
+                and not re.search(r"状态|已完成|待支付|待处理|待付款|成交|取消|completed|pending|cancelled|status",
+                                  task.question, re.IGNORECASE)
+            )
+            if unrestricted_status:
+                question += "\nCount all order statuses, including cancelled and pending. Omit any orders.status predicate."
         messages = initial_messages(
             question,
             schema=schema,
@@ -131,7 +154,14 @@ class SQLAgent:
         async def finish_answer(model_answer):
             result = report.query_result
             unit_note = ""
-            if "integer cents" in database.context:
+            if retail is not None:
+                scope = f"沿用第 {retail['source_turn']} 轮的 {retail['country']}，统计 {retail['bounds'][0][:7]}。"
+                unit = "销售额单位为英镑（GBP）。"
+                if metric_change:
+                    unit = ("统计有 ID 的去重客户，单位为位。" if metric_change["measure"] == "buyers" else
+                            "统计去重的销售发票，单位为笔。")
+                unit_note = scope + unit
+            elif "integer cents" in database.context:
                 if style in {"evidence_v221", DIRECT_EVIDENCE_STYLE} and order_database:
                     unit_note = order_amount_note(report.sql, result)
                 elif style == "evidence_v21" and any(
@@ -158,12 +188,13 @@ class SQLAgent:
         query = compiled is None
         if compiled is not None:
             report.sql = compiled
-            await emit("SQL_COMPILED", {"compiler": "order_v22", "sql": compiled})
+            compiler = "order_v22" if retail is None else "retail_metric_v10" if metric_change else "retail_month_v10"
+            await emit("SQL_COMPILED", {"compiler": compiler, "sql": compiled})
             result = report.query_result = await execute(compiled)
             if result.status != "ok":
                 raise AgentError(result.status, result.error)
             call = {
-                "id": "order_query",
+                "id": "order_query" if retail is None else "retail_query",
                 "type": "function",
                 "function": {"name": "execute_sql", "arguments": json.dumps({"sql": compiled})},
             }
@@ -231,8 +262,7 @@ class SQLAgent:
                         statement = grounded
                         await emit("SQL_REWRITTEN", {
                             "rule": "retail_month_followup_country",
-                            "original_sql": reply.sql,
-                            "sql": statement,
+                            "original_sql": reply.sql, "sql": statement,
                         })
                 if statement != reply.sql:
                     call = tool_message["tool_calls"][0]
@@ -243,7 +273,10 @@ class SQLAgent:
             violations = []
             if (v22 or self.settings.sql_prompt_version == "evidence_v21") and order_database:
                 grounded = state if plan.get("can_execute") else None
-                violations = intent_violations(reply.sql, task.question, grounded, city=canonical, settled=settled)
+                violations = intent_violations(
+                    reply.sql, task.question, grounded, city=canonical, settled=settled,
+                    unrestricted_status=unrestricted_status,
+                )
             if violations:
                 report.query_result = QueryResult(
                     status="SQL_INTENT_MISMATCH", error="Not executed: " + " ".join(violations)
@@ -298,7 +331,7 @@ class SQLAgent:
                         messages.append({"role": "user", "content": instruction})
                 query = False
             elif result.status in {"SQL_EXECUTION_ERROR", "SQL_INTENT_MISMATCH"} or (
-                (v22 or self.settings.sql_prompt_version == "evidence_v21")
+                self.settings.sql_prompt_version in FUNCTION_GUIDED_VERSIONS
                 and result.status == "POLICY_REJECTED"
                 and (result.error or "").startswith("not authorized to use function: ")
             ):

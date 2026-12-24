@@ -12,6 +12,7 @@ from agentserve.agents.order_sql import compile_order_sql, sql_literal
 from agentserve.domain.models import AgentError
 from agentserve.memory.models import ContextPack
 from agentserve.memory.state import StateChange, StateIntent, build_state
+from agentserve.memory_timing import pack_ready, phase
 from agentserve.storage.memory import MemoryRepository
 
 DATABASE = "business_orders_v1"
@@ -224,7 +225,9 @@ class OrderWorkbench:
 
     async def describe_order_months(self, report, journal, deadline):
         store = MemoryRepository(journal.store.tasks)
-        inputs = await store.inputs(report.task_id, self.memory.settings.recent_turns)
+        inputs = await store.inputs(
+            report.task_id, self.memory.settings.recent_turns, purpose="order_month_range",
+        )
         previous = next((entry for entry in reversed(inputs["entries"]) if entry.get("state")), None)
         if previous is None:
             reply(report, "请先查一个城市的订单，再问这批订单覆盖哪些月份。")
@@ -333,8 +336,10 @@ class OrderWorkbench:
         if match is None and follow is None and monthly is None:
             return task, None
         store = MemoryRepository(journal.store.tasks)
-        saved = await store.context(report.task_id)
-        inputs = await store.inputs(report.task_id, self.memory.settings.recent_turns)
+        saved = await store.context(report.task_id, purpose="order_short_query")
+        inputs = await store.inputs(
+            report.task_id, self.memory.settings.recent_turns, purpose="order_short_query",
+        )
         entries = [entry for entry in inputs["entries"] if entry.get("state")]
         prior = entries[-1]["state"] if entries else None
         refine = False
@@ -371,7 +376,9 @@ class OrderWorkbench:
                 return task, None
             cities = [city]
         if saved:
-            return task, ContextPack(**saved)
+            pack = ContextPack(**saved)
+            pack_ready(pack, "order_short_query", reused=True)
+            return task, pack
 
         changes = [StateChange(
             field="city", operation="set", operator="in" if len(cities) > 1 else "eq",
@@ -401,10 +408,11 @@ class OrderWorkbench:
                 changes.append(StateChange(field="group_by", operation="set", value=["city"],
                                            evidence=monthly["cities"]))
         intent = StateIntent(action="refine" if refine else "new", changes=changes)
-        state, target = build_state(
-            intent, entries, prior["name"] if prior else None, task.question,
-            inputs["cutoff_turn"] + 1, inputs["accepted_at"], True,
-        )
+        with phase("state_resolve"):
+            state, target = build_state(
+                intent, entries, prior["name"] if prior else None, task.question,
+                inputs["cutoff_turn"] + 1, inputs["accepted_at"], True,
+            )
         state["workbench_answer"] = kind
         pack = ContextPack(
             "", [target["entry_id"]] if target else [], inputs["cutoff_turn"], inputs["revision"],
@@ -413,15 +421,20 @@ class OrderWorkbench:
                 "resolution": "deterministic", "target_id": target["entry_id"] if target else None,
             },
         )
-        await store.save_context(report.task_id, journal.version, asdict(pack))
+        await store.save_context(report.task_id, journal.version, asdict(pack), purpose="order_short_query")
+        pack_ready(pack, "order_short_query")
         return task, pack
 
     async def prepare_scope_update(self, task, report, journal, date_edit):
         store = MemoryRepository(journal.store.tasks)
-        saved = await store.context(report.task_id)
+        saved = await store.context(report.task_id, purpose="order_scope_update")
         if saved and (saved.get("plan") or {}).get("resolution") == "scope_update":
-            return ContextPack(**saved)
-        inputs = await store.inputs(report.task_id, self.memory.settings.recent_turns)
+            pack = ContextPack(**saved)
+            pack_ready(pack, "order_scope_update", reused=True)
+            return pack
+        inputs = await store.inputs(
+            report.task_id, self.memory.settings.recent_turns, purpose="order_scope_update",
+        )
         entries = [entry for entry in inputs["entries"] if entry.get("state")]
         if not entries:
             return None
@@ -432,14 +445,16 @@ class OrderWorkbench:
             return None
         changes = [StateChange(field="date", operation="set", value=task.question, evidence=task.question)] if date_edit else []
         intent = StateIntent(action="refine", changes=changes)
-        state, target = build_state(intent, entries, prior["name"], task.question,
-                                    inputs["cutoff_turn"] + 1, inputs["accepted_at"], False)
+        with phase("state_resolve"):
+            state, target = build_state(intent, entries, prior["name"], task.question,
+                                        inputs["cutoff_turn"] + 1, inputs["accepted_at"], False)
         pack = ContextPack("", [target["entry_id"]], inputs["cutoff_turn"], inputs["revision"],
                            self.memory.policy.version, 0, {
                                "state": state, "action": "refine", "can_execute": True,
                                "resolution": "scope_update", "target_id": target["entry_id"],
                            })
-        await store.save_context(report.task_id, journal.version, asdict(pack))
+        await store.save_context(report.task_id, journal.version, asdict(pack), purpose="order_scope_update")
+        pack_ready(pack, "order_scope_update")
         return pack
 
     def ground_period(self, task, pack):

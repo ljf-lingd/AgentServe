@@ -5,6 +5,7 @@ import logging
 
 from agentserve.application.service import TaskService
 from agentserve.domain.models import AnalysisInput, MetricInput, TaskInput, TaskStateError
+from agentserve.memory_timing import MemoryTiming
 from agentserve.storage.repository import TaskRepository
 from agentserve.storage.steps import StepRepository
 
@@ -52,6 +53,7 @@ class Dispatcher:
             logger.error("Worker failed to save terminal state", exc_info=worker.exception())
 
     async def _run(self, row: dict) -> None:
+        memory_timing = MemoryTiming(applicable=bool(row.get("session_id")))
         try:
             if row["config_snapshot"] != self.service.execution_config:
                 await self.repository.fail(
@@ -79,15 +81,16 @@ class Dispatcher:
                 step_store=self.steps,
                 version=row["version"],
                 step_hook=self.step_hook,
+                memory_timing=memory_timing,
             )
             await self.repository.finish(report, expected_version=row["version"])
         except asyncio.CancelledError:
-            await self.repository.record_execution_stopped(row["task_id"])
+            await self.repository.record_execution_stopped(row["task_id"], memory_timing.payload())
             await self.steps.pause(row["task_id"], row["version"])
             raise
         except TaskStateError:
             # A cancellation may win after claim or immediately before final commit.
-            await self.repository.record_execution_stopped(row["task_id"])
+            await self.repository.record_execution_stopped(row["task_id"], memory_timing.payload())
         except Exception:
             # Task top-level is the only catch-all; details stay in application logs.
             logger.exception("Task %s failed", row["task_id"])
@@ -95,6 +98,7 @@ class Dispatcher:
                 row["task_id"],
                 "INTERNAL_ERROR",
                 "Unexpected task execution error; see application log",
+                memory_timing=memory_timing.payload(),
             )
         finally:
             self.workers.pop(row["task_id"], None)

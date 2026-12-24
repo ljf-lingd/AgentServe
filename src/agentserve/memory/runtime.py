@@ -4,10 +4,18 @@ import hashlib
 import time
 from dataclasses import asdict
 
+from agentserve.agents.retail_followup import metric_change, month_change, monthly_count, monthly_sales
+from agentserve.agents.retail_sql import RETAIL_DATABASE
 from agentserve.domain.models import AgentError
 from agentserve.memory.models import ContextPack, RetrievalPlan
 from agentserve.memory.policy import pack_context, parse_output, policy_for
+from agentserve.memory.state import independent_request
+from agentserve.memory.state_rules import exact_order_reference
+from agentserve.memory_timing import pack_ready, phase
 from agentserve.storage.memory import MemoryRepository
+
+
+ORDER_DATABASES = {"business_orders_v1", "demo_orders"}
 
 
 class MemoryRuntime:
@@ -50,13 +58,36 @@ class MemoryRuntime:
                     getattr(self.policy, "plan_type", RetrievalPlan),
                     "memory_plan",
                 )
+            pack_ready(pack, (pack.plan or {}).get("route", self.settings.policy), reused=True)
             await emit("MEMORY_CONTEXT_REUSED", {"cutoff_turn": pack.cutoff_turn})
             return pack
-        inputs = await store.inputs(report.task_id, self.settings.recent_turns)
+        recent = self.settings.recent_turns
+        read_options = {}
+        fallback_inputs = None
+        if self.settings.optimization != "legacy":
+            if not self.policy or (
+                self.settings.policy == "state_on_demand" and task.database_id not in ORDER_DATABASES
+            ):
+                read_options = {"include_entries": False, "purpose": "recent_window"}
+            elif self.settings.policy == "state_on_demand" and independent_request(task.question):
+                recent = 0
+                read_options = {"include_entries": False, "purpose": "independent"}
+            elif self.settings.policy == "state_on_demand":
+                reference = exact_order_reference(task.question)
+                if reference:
+                    _, name, version = reference
+                    recent = 0
+                    read_options = {"named_version": (name, version), "purpose": "named_version"}
+
+                    async def fallback_inputs():
+                        return await store.inputs(report.task_id, self.settings.recent_turns)
+
+        inputs = await store.inputs(report.task_id, recent, **read_options)
         started = time.monotonic()
         if self.policy:
+            policy_options = {"fallback_inputs": fallback_inputs} if fallback_inputs is not None else {}
             pack = await self.policy.prepare(
-                task, inputs, generate, self.resources, self.settings, deadline
+                task, inputs, generate, self.resources, self.settings, deadline, **policy_options,
             )
         else:
             pack = await pack_context(
@@ -68,8 +99,32 @@ class MemoryRuntime:
             }:
                 from agentserve.memory.state import window_order_plan
 
-                pack.plan = window_order_plan(task.question, inputs)
+                with phase("rule_parse"):
+                    pack.plan = window_order_plan(task.question, inputs)
+        if (self.model.settings.retail_followup and task.database_id == RETAIL_DATABASE
+                and task.mode in {None, "sql"} and (pack.plan or {}).get("route") == "recent_window"):
+            source = next((turn for turn in reversed(inputs["recent"])
+                           if turn["status"] == "COMPLETED" and turn["sql"]), None)
+            if source is None and (bounds := month_change(task.question, explicit_source=True)):
+                source = await store.last_successful_query(report.task_id)
+                compiled = monthly_sales(source["sql"], bounds) if source else None
+                pack.plan["retail_recovery"] = {
+                    "source_turn": source["turn_no"] if source else None,
+                    "source_task_id": source["task_id"] if source else None,
+                    "country": compiled[0] if compiled else None,
+                    "bounds": bounds,
+                    "sql": compiled[1] if compiled else None,
+                }
+            elif source and (measure := metric_change(task.question)):
+                compiled = monthly_count(source["sql"], measure)
+                if compiled:
+                    country, bounds, sql = compiled
+                    pack.plan["retail_metric_change"] = {
+                        "source_turn": source["turn_no"], "source_task_id": source["task_id"],
+                        "country": country, "bounds": bounds, "measure": measure, "sql": sql,
+                    }
         await store.save_context(report.task_id, journal.version, asdict(pack))
+        pack_ready(pack, (pack.plan or {}).get("route", self.settings.policy))
         await emit(
             "MEMORY_PREPARED",
             {"client_seconds": time.monotonic() - started, "tokens": pack.token_count},

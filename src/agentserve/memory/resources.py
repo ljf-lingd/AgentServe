@@ -6,6 +6,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from agentserve.domain.models import AgentError
+from agentserve.memory_timing import current, phase
 
 
 class ResourceInfo(BaseModel):
@@ -47,11 +48,18 @@ class MemoryResources:
         return vectors
 
     async def count(self, text, deadline):
-        return (await self._post("count", {"texts": [text]}, deadline))["counts"][0]
+        with phase("pack_tokenizer"):
+            return (await self._post("count", {"texts": [text]}, deadline))["counts"][0]
 
     async def guard(self, messages, tools, max_tokens, limit, deadline):
-        result = await self._post("count", {"messages": messages, "tools": tools}, deadline)
-        if result["counts"][0] + max_tokens > limit:
+        with phase("model_input_guard"):
+            result = await self._post("count", {"messages": messages, "tools": tools}, deadline)
+        input_tokens = result["counts"][0]
+        timing = current.get()
+        if timing is not None:
+            timing.input_guards.append({"input_tokens": input_tokens, "reserved_output": max_tokens,
+                                        "limit": limit})
+        if input_tokens + max_tokens > limit:
             raise AgentError(
                 "MODEL_CONTEXT_LIMIT", "Required input and reserved output exceed context"
             )
