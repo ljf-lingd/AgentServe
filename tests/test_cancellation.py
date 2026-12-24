@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ from test_task_api import BODY, model, terminal
 
 from agentserve.api.app import create_app
 from agentserve.domain.models import AgentError, RunReport, TaskInput
+from agentserve.llm import execution
 from agentserve.storage.repository import TaskRepository
 from agentserve.storage.steps import StepRepository
 
@@ -158,9 +160,18 @@ async def test_cancel_between_claim_and_worker_registration_never_calls_model(
         assert not any(e["type"] == "MODEL_STARTED" for e in events)
 
 
-async def test_cancel_during_retry_backoff_prevents_next_attempt(settings):
+async def test_cancel_during_retry_backoff_prevents_next_attempt(settings, monkeypatch):
     settings.model_retry_backoff_seconds = 1
+    backing_off = asyncio.Event()
     requests = 0
+
+    async def block_backoff(delay):
+        assert delay == 1
+        backing_off.set()
+        await asyncio.Future()
+
+    # Hold this model executor at the retry wait while ASGI and SQLite keep their real clocks.
+    monkeypatch.setattr(execution, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": block_backoff})))
 
     def unavailable(request):
         nonlocal requests
@@ -173,14 +184,11 @@ async def test_cancel_during_retry_backoff_prevents_next_attempt(settings):
         httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client,
     ):
         task_id = (await client.post("/tasks", json=BODY)).json()["task_id"]
-        async with asyncio.timeout(1):
-            while True:
-                events = (await client.get(f"/tasks/{task_id}/events")).json()["events"]
-                if any(e["type"] == "MODEL_RETRY_SCHEDULED" for e in events):
-                    break
-                await asyncio.sleep(0.005)
+        async with asyncio.timeout(10):
+            await backing_off.wait()
         await client.post(f"/tasks/{task_id}/cancel")
-        await stopped(client, task_id)
+        events = await stopped(client, task_id)
+        assert any(e["type"] == "MODEL_RETRY_SCHEDULED" for e in events)
         assert requests == 1
 
 
