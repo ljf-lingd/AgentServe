@@ -2,15 +2,27 @@
 
 import json
 import time
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from agentserve.domain.models import AgentError, TaskStateError
+from agentserve.memory_timing import measure, storage_operation
 from agentserve.storage.repository import TaskRepository
 
 
 class MemoryRepository:
     def __init__(self, tasks: TaskRepository):
         self.tasks = tasks
+
+    @asynccontextmanager
+    async def _read_lock(self, phases):
+        with measure(phases, "lock_wait"):
+            await self.tasks.lock.acquire()
+        try:
+            with measure(phases, "fetch"):
+                yield self.tasks.connection
+        finally:
+            self.tasks.lock.release()
 
     async def create_session(
         self, database_id: str, policy_identity: str, *, owner_id: str | None = None
@@ -62,46 +74,124 @@ class MemoryRepository:
             "error": json.loads(row["error_json"] or "null"),
         }
 
-    async def inputs(self, task_id: str, recent_turns: int) -> dict:
-        async with self.tasks.lock:
+    async def last_successful_query(self, task_id: str) -> dict | None:
+        with storage_operation("last_successful_query", "retail_month") as observation:
+            phases = observation["phases"] if observation is not None else None
+            async with self._read_lock(phases) as conn:
+                rows = await conn.execute_fetchall(
+                    """SELECT prior.task_id, prior.turn_no, json_extract(prior.report_json,'$.sql') AS sql
+                       FROM tasks AS current JOIN tasks AS prior
+                         ON prior.session_id=current.session_id AND prior.turn_no<current.turn_no
+                        AND json_extract(prior.input_json,'$.database_id')=json_extract(current.input_json,'$.database_id')
+                       WHERE current.task_id=? AND prior.status='COMPLETED'
+                         AND json_extract(prior.report_json,'$.query_result.status')='ok'
+                         AND json_extract(prior.report_json,'$.sql')<>''
+                       ORDER BY prior.turn_no DESC LIMIT 1""", (task_id,),
+                )
+            if observation is not None:
+                observation.update(recent_rows=len(rows), returned_json_bytes=len(rows[0]["sql"].encode()) if rows else 0)
+            return dict(rows[0]) if rows else None
+
+    async def inputs(
+        self, task_id: str, recent_turns: int, *, purpose="runtime", include_entries=True,
+        named_version: tuple[str, str] | None = None,
+    ) -> dict:
+        with storage_operation("inputs", purpose) as observation:
+            return await self._inputs(task_id, recent_turns, include_entries, named_version, observation)
+
+    async def _inputs(self, task_id, recent_turns, include_entries, named_version, observation):
+        phases = observation["phases"] if observation is not None else None
+        async with self._read_lock(phases) as conn:
             row = (
-                await self.tasks.connection.execute_fetchall(
+                await conn.execute_fetchall(
                     "SELECT session_id,turn_no,created_at FROM tasks WHERE task_id=?", (task_id,)
                 )
             )[0]
             session = (
-                await self.tasks.connection.execute_fetchall(
+                await conn.execute_fetchall(
                     "SELECT revision FROM sessions WHERE session_id=?", (row["session_id"],)
                 )
             )[0]
-            recent = await self.tasks.connection.execute_fetchall(
-                """SELECT * FROM tasks WHERE session_id=? AND turn_no<?
-                AND status IN ('COMPLETED','FAILED','CANCELLED') ORDER BY turn_no DESC LIMIT ?""",
-                (row["session_id"], row["turn_no"], recent_turns),
+            bounds = (row["session_id"], row["turn_no"])
+            recent = []
+            if recent_turns:
+                recent = await conn.execute_fetchall(
+                    """SELECT * FROM tasks WHERE session_id=? AND turn_no<?
+                    AND status IN ('COMPLETED','FAILED','CANCELLED') ORDER BY turn_no DESC LIMIT ?""",
+                    (*bounds, recent_turns),
+                )
+            entries = []
+            if named_version is not None:
+                name, version = named_version
+                entries = await conn.execute_fetchall(
+                    """SELECT * FROM memory_entries WHERE session_id=? AND turn_no<?
+                    AND json_extract(entry_json,'$.state.name')=?
+                    ORDER BY turn_no DESC,entry_id DESC LIMIT 1""", (*bounds, name),
+                )
+                if version == "original":
+                    entries += await conn.execute_fetchall(
+                        """SELECT * FROM memory_entries WHERE session_id=? AND turn_no<?
+                        AND json_extract(entry_json,'$.state.name')=?
+                        ORDER BY turn_no,entry_id LIMIT 1""", (*bounds, name),
+                    )
+                elif version != "latest":
+                    entries += await conn.execute_fetchall(
+                        """SELECT * FROM memory_entries WHERE session_id=? AND turn_no<?
+                        AND json_extract(entry_json,'$.state.name')=?
+                        AND json_extract(entry_json,'$.state.version_id')=?
+                        ORDER BY turn_no DESC,entry_id DESC LIMIT 1""", (*bounds, name, version),
+                    )
+            elif include_entries:
+                entries = await conn.execute_fetchall(
+                    "SELECT * FROM memory_entries WHERE session_id=? AND turn_no<? ORDER BY turn_no,entry_id",
+                    bounds,
+                )
+        if observation is not None:
+            observation.update(
+                recent_rows=len(recent), entry_rows=len(entries),
+                returned_json_bytes=sum(
+                    len(value.encode("utf-8"))
+                    for rows in (recent, entries)
+                    for result in rows
+                    for name in result.keys()
+                    if name.endswith("_json") and (value := result[name]) is not None
+                ),
             )
-            entries = await self.tasks.connection.execute_fetchall(
-                "SELECT * FROM memory_entries WHERE session_id=? AND turn_no<? ORDER BY turn_no,entry_id",
-                (row["session_id"], row["turn_no"]),
-            )
-        return {
-            "cutoff_turn": row["turn_no"] - 1,
-            "revision": session["revision"],
-            "accepted_at": row["created_at"],
-            "recent": [self._turn(r) for r in reversed(recent)],
-            "entries": [
-                {**json.loads(e["entry_json"]), "vector": json.loads(e["vector_json"])}
-                for e in entries
-            ],
-        }
+        with measure(phases, "decode"):
+            if named_version is not None:
+                unique_entries = {entry["entry_id"]: entry for entry in entries}
+                entries = sorted(unique_entries.values(), key=lambda e: (e["turn_no"], e["entry_id"]))
+            return {
+                "cutoff_turn": row["turn_no"] - 1,
+                "revision": session["revision"],
+                "accepted_at": row["created_at"],
+                "recent": [self._turn(r) for r in reversed(recent)],
+                "entries": [
+                    {**json.loads(e["entry_json"]), "vector": json.loads(e["vector_json"])}
+                    for e in entries
+                ],
+            }
 
-    async def context(self, task_id: str) -> dict | None:
-        async with self.tasks.lock:
-            rows = await self.tasks.connection.execute_fetchall(
-                "SELECT context_json FROM memory_contexts WHERE task_id=?", (task_id,)
-            )
-        return json.loads(rows[0][0]) if rows else None
+    async def context(self, task_id: str, *, purpose="runtime") -> dict | None:
+        with storage_operation("context_lookup", purpose) as observation:
+            phases = observation["phases"] if observation is not None else None
+            async with self._read_lock(phases) as conn:
+                rows = await conn.execute_fetchall(
+                    "SELECT context_json FROM memory_contexts WHERE task_id=?", (task_id,)
+                )
+            if observation is not None:
+                observation.update(
+                    hit=bool(rows), returned_json_bytes=len(rows[0][0].encode("utf-8")) if rows else 0,
+                )
+            if rows:
+                with measure(phases, "decode"):
+                    return json.loads(rows[0][0])
 
-    async def save_context(self, task_id: str, version: int, context: dict) -> None:
+    async def save_context(self, task_id: str, version: int, context: dict, *, purpose="runtime") -> None:
+        with storage_operation("context_save", purpose):
+            await self._save_context(task_id, version, context)
+
+    async def _save_context(self, task_id, version, context):
         async with self.tasks.transaction() as conn:
             rows = await conn.execute_fetchall(
                 "SELECT status,version FROM tasks WHERE task_id=?", (task_id,)

@@ -14,6 +14,7 @@ from agentserve.memory.models import (
     RetrievalPlan,
 )
 from agentserve.memory.retrieval import retrieve
+from agentserve.memory_timing import phase
 
 PLAN_PROMPT = """Plan retrieval for the current read-only SQL question. Return only JSON:
 {"action":"new|refine|resume|clarify","search_query":"standalone retrieval query",
@@ -72,16 +73,18 @@ async def pack_context(
         base.update(query_action=plan.action, target_id=plan.target_id)
         if "updates1" in version:
             base["explicit_changes"] = plan.changes
-    text = json.dumps(base, ensure_ascii=False)
+    with phase("pack_assembly"):
+        text = json.dumps(base, ensure_ascii=False)
     count = await resources.count(text, deadline)
     if count > settings.context_tokens:
         raise AgentError("MEMORY_CONTEXT_LIMIT", "Recent required turns exceed memory budget")
     accepted = []
     for entry in selected:
-        candidate = visible(entry)
-        trial = json.dumps(
-            {**base, "retrieved_memories": accepted + [candidate]}, ensure_ascii=False
-        )
+        with phase("pack_assembly"):
+            candidate = visible(entry)
+            trial = json.dumps(
+                {**base, "retrieved_memories": accepted + [candidate]}, ensure_ascii=False
+            )
         tokens = await resources.count(trial, deadline)
         if tokens <= settings.context_tokens:
             accepted.append(candidate)

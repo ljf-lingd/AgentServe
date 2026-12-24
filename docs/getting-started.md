@@ -72,6 +72,10 @@ python scripts/setup/prepare_online_retail_ii.py /path/to/online-retail-ii.zip d
 
 V8 的双库工作台使用 `configs/app.v8.json`。准备本页的合成数据、UCI 库、资源服务及前端构建后，按 V8 指南启动匹配的应用端和 vLLM 配置。原有通用兼容模型和 V7 启动步骤可用于相应基线。 [V8 启动指南](v8-release.md)
 
+## 6. 使用 V10.1 工作台
+
+完成合成数据、UCI 数据、匹配的原生 Suffix 推理服务和前端构建后，设置 `AGENTSERVE_CONFIG=configs/app.v101.json` 和独立的 `AGENTSERVE_WEB_STATE_DIR=state/workbench-v101`，按第 3 节启动。`memory.optimization=projected_history` 启用 V9 历史投影，`retail_followup=true` 启用 V10.1 日期覆盖、来源恢复和受限指标切换。用 `configs/app.v8.json` 与原状态目录启动即可使用 V8 基线。 [复现与演示](v9-v10-reproduction.md)
+
 ## 排查
 
 | 现象 | 检查 |

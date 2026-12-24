@@ -26,6 +26,17 @@ CONCISE_ANSWER_PROMPT = (
     "不要自行推算未提供的总数，不要推测业务原因。"
 )
 
+SQLITE_SCHEMA_VERSION = "sqlite_schema_v1"
+FUNCTION_GUIDED_VERSIONS = frozenset({"evidence_v21", "evidence_v22", SQLITE_SCHEMA_VERSION})
+SQLITE_SCHEMA_INSTRUCTIONS = (
+    "Bind every referenced column to its owning table in the supplied schema. "
+    "A table alias can reference only columns of that table or subquery. "
+    "Preserve exact column spelling and quote identifiers containing spaces or punctuation. "
+    "Check join keys, aggregation grain and requested output columns against the question "
+    "and its benchmark evidence. On a missing-column error, inspect the schema for the "
+    "column owner and correct the alias or join before retrying.\n"
+)
+
 EVIDENCE_INSTRUCTIONS = (
     "Removing ALL occurrences of a substring uses SQLite replace(text, old, ''). "
     "That operation already removes every position; do not wrap it in another string function. "
@@ -61,8 +72,10 @@ def initial_messages(
     instructions = SYSTEM_PROMPT + (PROJECTION_INSTRUCTIONS if version == "projection_v1" else "")
     if version in {"evidence_v21", "evidence_v22"}:
         instructions += EVIDENCE_INSTRUCTIONS
+    if version == SQLITE_SCHEMA_VERSION:
+        instructions += SQLITE_SCHEMA_INSTRUCTIONS
     system = instructions + context + "\nSchema:\n" + schema
-    if version in {"evidence_v21", "evidence_v22"} and functions is not None:
+    if version in FUNCTION_GUIDED_VERSIONS and functions is not None:
         system += (
             "\nAllowed SQLite functions: "
             + ", ".join(functions)

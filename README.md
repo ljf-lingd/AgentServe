@@ -6,7 +6,20 @@ AgentServe is a research-oriented SQL agent for studying session memory, evidenc
 
 [研究设计与源码](docs/research.md) · [评测与复现](docs/evaluation.md) · [V5 真机运行手册](docs/v5-reproduction.md) · [安装与启动](docs/getting-started.md) · [接入自己的模型和数据](docs/customization.md)
 
-## 当前版本 · V8
+## 当前版本 · V10.1
+
+在同一会话中先查询一个国家的月销售额。隔着两条日期覆盖提示，再明确引用刚才成功的查询并只改月份，V10.1 会沿用已核验的国家和销售额口径。工作台显示来源轮、国家与月份。
+
+| 固定负载 | Baseline → 候选 |
+| --- | --- |
+| V9.2 长历史订单，每臂 2,064 轮 | 工作流 2,060/2,064 → 2,064/2,064。长链回退输入 Token 减少 43.4%。 |
+| V10.1 UCI 零售，每臂 75 轮 | 工作流 68/75 → 72/75，完整会话 17/24 → 21/24，总 Token 减少 14.1%。 |
+
+这两项均为固定 RTX 4090 与 Qwen2.5-7B-Instruct 的受控实验。零售留出仍有三条主题指代澄清失败。 [V9.2 结果](docs/v9-memory-results.md) · [V10.1 验收](docs/v10-retail-validation.md)
+
+使用 [V10.1 工作台配置](configs/app.v101.json) 启用按需历史和受限零售条件继承。快速运行、无 GPU 小样、真机对照和三分钟演示见 [V9–V10 复现与演示](docs/v9-v10-reproduction.md)。
+
+### V8 推理基线
 
 工作台新增跨请求 Suffix 默认配置，并提供可切换的 Suffix + AgSpec 反馈和 Session-SAM 基线。在同一张 RTX 4090、同一 Qwen2.5-7B-Instruct 的 UCI 四并发对照中，原生跨请求 Suffix 相比 Session-SAM 的任务 JCT P95 低 **39.3%–39.6%**，正确任务吞吐高 **34.4%–35.8%**。四组各轮正确数均为 71/72。 [V8 启动](docs/v8-release.md) · [配对评测与复现](docs/v8-suffix-evaluation.md)
 
@@ -14,7 +27,7 @@ AgentServe is a research-oriented SQL agent for studying session memory, evidenc
 
 部署使用单应用进程。跨请求 Suffix 缓存在同一推理进程内共享，应只用于允许共享缓存的请求范围。BIRD Mini-Dev SQLite 的历史结果为 36/500，产品适用范围是配置过库表和业务口径的受控分析。 [评测条件](docs/evaluation.md)
 
-## V8 架构
+## 架构
 
 ```mermaid
 flowchart TD
@@ -62,6 +75,8 @@ V5 通过真实模型与故障注入验证了模型响应超时、进程退出�
 | V5–V6 | 从回答阶段扩展到各模型生成阶段的推测解码，用工作台混合任务比较端到端 JCT。 |
 | V7–V7.1 | 接入 UCI 零售数据进行跨数据集验证，修复全量库中已复现的日期查询超时。 |
 | V8 | 接入原生跨请求 Suffix 和可选的基于验证反馈的草稿长度调整，保留 Session-SAM 供配对评测。 |
+| V9 | 增加任务账本的用量归因和记忆计时，按任务类型读取会话历史并加入可选的历史投影。 |
+| V10–V10.1 | 加入受限的零售月度来源恢复、日期覆盖提示和指标切换，保留现有 V8 行为供配对比较。 |
 
 [更新日志](CHANGELOG.md)
 

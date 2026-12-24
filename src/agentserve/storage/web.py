@@ -70,6 +70,15 @@ def public_task(task: dict) -> dict:
         ) if key in report},
         "citations": (report.get("knowledge") or {}).get("citations", []),
     }
+    if report and (report.get("query_result") or {}).get("status") == "ok":
+        plan = ((report.get("memory_context") or {}).get("plan") or {})
+        scope = plan.get("retail_recovery") or plan.get("retail_metric_change")
+        if scope:
+            result["report"]["retail_scope"] = {
+                "source_turn": scope["source_turn"],
+                "country": scope["country"],
+                "month": scope["bounds"][0][:7],
+            }
     return result
 
 

@@ -56,6 +56,9 @@ class MemorySettings(BaseModel):
     plan_max_tokens: int = Field(default=512, ge=128, le=1024)
     write_max_tokens: int = Field(default=1024, ge=256, le=2048)
     max_model_calls: int = Field(default=2, ge=2, le=2)
+    optimization: Literal["legacy", "bounded_reads", "lazy_planner", "projected_history"] = Field(
+        default="legacy", exclude_if=lambda value: value == "legacy",
+    )
 
 
 class KnowledgeSettings(BaseModel):
@@ -96,7 +99,7 @@ class Settings(BaseModel):
         "baseline", "concise_v1", "bounded_v1", "evidence_v21", "evidence_v221", "evidence_direct_v5"
     ] = "baseline"
     sql_prompt_version: Literal[
-        "baseline", "projection_v1", "evidence_v21", "evidence_v22"
+        "baseline", "projection_v1", "evidence_v21", "evidence_v22", "sqlite_schema_v1"
     ] = "baseline"
     sql_function_profile: Literal["baseline", "with_replace_v1"] = "baseline"
     state_database: Path = Path("../state/tasks.sqlite")
@@ -111,6 +114,7 @@ class Settings(BaseModel):
     knowledge: KnowledgeSettings | None = None
     metric: MetricSettings | None = None
     analysis_enabled: bool = False
+    retail_followup: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("base_url")
     @classmethod

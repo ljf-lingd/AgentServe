@@ -27,6 +27,7 @@ export type Task = {
   report: null | {
     answer?: string
     answer_source?: string
+    retail_scope?: { source_turn: number; country: string; month: string }
     query_result?: { columns: string[]; rows: unknown[][]; truncated: boolean } | null
     citations: { path: string; anchor: string; version: string; quote: string }[]
     metric?: { unit: string }

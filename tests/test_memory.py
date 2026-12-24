@@ -107,6 +107,16 @@ async def test_session_commit_history_sources_and_single_turn_compatibility(sett
         assert snapshot["cutoff_turn"] == 1 and len(snapshot["selected"]) == 1
         assert snapshot["selected"][0]["task_id"] == first["task_id"]
         assert "vector" not in snapshot["selected"][0]
+        events = (await client.get(f"/tasks/{second}/events")).json()["events"]
+        timing = events[-1]["payload"]["memory_timing"]
+        assert timing["status"] == "prepared" and timing["pack"]["selected_entries"] == 1
+        lookup, inputs, save = timing["storage"]
+        assert lookup["kind"] == "context_lookup" and lookup["hit"] is False
+        assert inputs["kind"] == "inputs" and inputs["entry_rows"] == inputs["recent_rows"] == 1
+        assert inputs["returned_json_bytes"] > 0
+        assert set(inputs["phases"]) == {"total", "lock_wait", "fetch", "decode"}
+        assert save["kind"] == "context_save"
+        assert timing["phases"]["pack_tokenizer"]["calls"] == 2
         history = (await client.get(f"/sessions/{sid}/history?limit=1")).json()
         assert len(history["turns"]) == 1 and history["next_after_turn"] == 1
         history = (await client.get(f"/sessions/{sid}/history?after_turn=1")).json()
@@ -115,6 +125,8 @@ async def test_session_commit_history_sources_and_single_turn_compatibility(sett
             await client.post("/tasks", json={"database_id": "demo_orders", "question": "客户数量"})
         ).json()["task_id"]
         assert (await terminal(client, single))["report"]["memory_calls"] == 0
+        events = (await client.get(f"/tasks/{single}/events")).json()["events"]
+        assert events[-1]["payload"]["memory_timing"]["status"] == "not_applicable"
 
 
 async def test_failed_memory_write_retains_sql_and_activates_nothing(settings):
@@ -226,6 +238,11 @@ async def test_recovery_reuses_context_and_committed_memory_model(settings, stag
         row = await terminal(client, tid)
         assert row["status"] == "COMPLETED", row
         assert (await client.get(f"/tasks/{tid}/context")).json() == frozen
+        events = (await client.get(f"/tasks/{tid}/events")).json()["events"]
+        timing = events[-1]["payload"]["memory_timing"]
+        assert timing["status"] == "reused"
+        assert [op["kind"] for op in timing["storage"]] == ["context_lookup"]
+        assert timing["storage"][0]["hit"] is True
         assert sum("Plan retrieval" in c["messages"][0]["content"] for c in calls) == 1
         assert (
             len(
@@ -305,6 +322,16 @@ async def test_cancel_during_memory_write_never_activates_draft(settings):
             await reached.wait()
         await client.post(f"/tasks/{tid}/cancel")
         assert (await terminal(client, tid))["status"] == "CANCELLED"
+        async with asyncio.timeout(3):
+            while True:
+                events = (await client.get(f"/tasks/{tid}/events")).json()["events"]
+                stop = next((e for e in events if e["type"] == "APPLICATION_EXECUTION_STOPPED"), None)
+                if stop:
+                    break
+                await asyncio.sleep(0.005)
+        timing = stop["payload"]["memory_timing"]
+        assert timing["status"] == "prepared"
+        assert timing["phases"]["draft_prepare"]["incomplete"] == 1
         assert (
             await app.state.tasks.repository.connection.execute_fetchall(
                 "SELECT * FROM memory_entries"

@@ -343,6 +343,16 @@ async def test_cross_year_followup_uses_last_explicit_year_and_handles_empty_ran
             report = (await app.state.tasks.repository.get(task_id))["report"]
             assert report["memory_context"]["plan"]["state"]["workbench_period"] == [start, end]
             assert report["query_result"]["rows"] == [[cents]]
+            if question != cases[0][0]:
+                repository = app.state.tasks.repository
+                events = await repository.events(task_id, limit=1000)
+                timing = events[-1]["payload"]["memory_timing"]
+                assert timing["pack"]["path"] == "order_scope_update"
+                assert timing["pack"]["counted_pack_tokens"] is None
+                assert [op["kind"] for op in timing["storage"]] == [
+                    "context_lookup", "inputs", "context_save",
+                ]
+                assert all(op["purpose"] == "order_scope_update" for op in timing["storage"])
             if cents is None:
                 assert report["answer"] == "所查范围内没有可汇总的金额。"
 

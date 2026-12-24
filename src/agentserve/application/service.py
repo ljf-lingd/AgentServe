@@ -11,12 +11,15 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from agentserve.agents.retail_followup import month_change
+from agentserve.agents.retail_sql import RETAIL_DATABASE
 from agentserve.agents.sql import SQLAgent
 from agentserve.application.execution import execution_snapshot
 from agentserve.application.order_workbench import DATABASE as ORDER_DATABASE
 from agentserve.application.order_workbench import calendar_bounds, calendar_mentions
 from agentserve.domain.models import AgentError, RunReport, TaskInput
 from agentserve.llm.client import phase_draft_scope
+from agentserve.memory_timing import MemoryTiming, current as current_memory_timing, phase as memory_phase
 from agentserve.runtime.journal import StepJournal
 from agentserve.storage.steps import StepRepository
 
@@ -36,6 +39,11 @@ class TaskService:
         self.execution_config = execution_snapshot(agent.settings)
         identity = self.execution_config["execution_identity"]
         root = Path(__file__).resolve().parents[1]
+        if agent.settings.retail_followup:
+            identity["retail_followup_sha256"] = {
+                path: sha256((root / path).read_bytes()).hexdigest()
+                for path in ("agents/retail_followup.py", "application/service.py", "storage/memory.py")
+            }
         if workbench:
             identity["workbench_implementation_sha256"] = sha256(
                 (root / "application/order_workbench.py").read_bytes()
@@ -71,6 +79,7 @@ class TaskService:
         step_store: StepRepository | None = None,
         version: int | None = None,
         step_hook=None,
+        memory_timing: MemoryTiming | None = None,
     ) -> RunReport:
         if task.database_id not in self.agent.settings.databases:
             raise AgentError("UNKNOWN_DATABASE", "database_id is not configured")
@@ -109,6 +118,7 @@ class TaskService:
             phase_draft_scope.set(partial(step_store.phase_draft_history, report.task_id))
             if self.agent.settings.session_sam_all_phases and step_store and task.session_id else None
         )
+        timing_token = current_memory_timing.set(memory_timing)
         try:
             async with asyncio.timeout_at(deadline):
                 if remaining <= 0:
@@ -124,27 +134,35 @@ class TaskService:
                     dataset = self.agent.settings.databases[task.database_id].workbench
                     if dataset and task.mode in {None, "sql"} and task.question:
                         mentions = calendar_mentions(task.question)
+                        bounds = None
                         if mentions and mentions[0]["year"]:
                             try:
-                                start, end = calendar_bounds(mentions, dataset.first_date.year)
+                                bounds = calendar_bounds(mentions, dataset.first_date.year)
                             except ValueError:
-                                start, end = "", ""
-                            if start and (end <= dataset.first_date.isoformat() or start > dataset.last_date.isoformat()):
+                                pass
+                        elif self.agent.settings.retail_followup and task.database_id == RETAIL_DATABASE:
+                            bounds = month_change(task.question) or month_change(task.question, explicit_source=True)
+                        if bounds:
+                            start, end = bounds
+                            if end <= dataset.first_date.isoformat() or start > dataset.last_date.isoformat():
                                 report.answer_source = "workbench"
                                 report.answer = (
                                     f"{COVERAGE_NOTICE}当前数据覆盖 "
                                     f"{dataset.first_date} 至 {dataset.last_date}。"
                                 )
                     if report.answer_source != "workbench" and task.database_id == ORDER_DATABASE:
-                        task, pack = await self.workbench.prepare(task, report, journal, deadline)
+                        with memory_phase("workbench_prepare"):
+                            task, pack = await self.workbench.prepare(task, report, journal, deadline)
                 if task.session_id and report.answer_source != "workbench":
                     stage = "memory_prepare"
                     if self.memory is None:
                         raise AgentError("MEMORY_DISABLED", "Session memory is not configured")
                     if pack is None:
-                        pack = await self.memory.prepare(task, report, emit, journal, deadline)
+                        with memory_phase("runtime_prepare"):
+                            pack = await self.memory.prepare(task, report, emit, journal, deadline)
                     if self.workbench and task.database_id == ORDER_DATABASE:
-                        pack = self.workbench.ground_period(task, pack)
+                        with memory_phase("ground_period"):
+                            pack = self.workbench.ground_period(task, pack)
                         if (pack.plan or {}).get("render_calendar_count") and not task.answer_mode:
                             task = task.model_copy(update={"answer_mode": "explain"})
                     report.memory_context = {
@@ -153,7 +171,8 @@ class TaskService:
                         if k not in {"planning_messages", "selected"}
                     }
                 if report.answer_source == "workbench":
-                    pass
+                    if memory_timing is not None and not memory_timing.storage:
+                        memory_timing.skipped = "workbench_direct"
                 elif task.mode == "knowledge":
                     stage = "knowledge"
                     if self.knowledge is None:
@@ -216,9 +235,10 @@ class TaskService:
                     self.workbench.finish(task, report, pack)
                 if pack:
                     stage = "memory_write"
-                    report.memory_draft = await self.memory.encode(
-                        task, report, pack, emit, journal, deadline
-                    )
+                    with memory_phase("draft_prepare"):
+                        report.memory_draft = await self.memory.encode(
+                            task, report, pack, emit, journal, deadline
+                        )
             report.status = "COMPLETED"
         except TimeoutError:
             report.status = "FAILED"
@@ -232,11 +252,15 @@ class TaskService:
             elif report.query_result is not None and report.query_result.status == "ok":
                 report.error["stage"] = "summary"
         finally:
+            current_memory_timing.reset(timing_token)
             if draft_token is not None:
                 phase_draft_scope.reset(draft_token)
         report.elapsed_seconds = time.monotonic() - started
+        terminal = {"error": report.error}
+        if memory_timing is not None:
+            terminal["memory_timing"] = memory_timing.payload()
         await emit(
             "TASK_COMPLETED" if report.status == "COMPLETED" else "TASK_FAILED",
-            {"error": report.error},
+            terminal,
         )
         return report

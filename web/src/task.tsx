@@ -27,10 +27,15 @@ function Output({ task, compact }: { task: Task; compact: boolean }) {
   const { report } = task
   if (!report) return null
   const result = report.query_result
+  const scope = report.retail_scope
+  const source = scope && <Typography.Text type="secondary">
+    沿用第 {scope.source_turn} 轮 · {scope.country} · {scope.month}
+  </Typography.Text>
   if (compact) {
     const answer = chatAnswer(task)
     return <Space orientation="vertical" size="small" className="full">
       {answer && <Typography.Text className="answer">{answer}</Typography.Text>}
+      {source}
       {result?.truncated && <Alert type="warning" title="只展示已返回的部分记录，请缩小查询范围。" />}
     </Space>
   }
@@ -47,6 +52,7 @@ function Output({ task, compact }: { task: Task; compact: boolean }) {
     <Space orientation="vertical" size="middle" className="full">
       {answer && !['model', 'tool_values'].includes(report.answer_source ?? '') &&
         <Typography.Paragraph className="answer">{answer}</Typography.Paragraph>}
+      {source}
       {window && <Typography.Text type="secondary">
         {task.input.analysis
           ? `统计月份 ${window.start.slice(0, 7)} 至 ${shiftMonth(window.end.slice(0, 7), -1)}（含）`

@@ -42,8 +42,12 @@ def covers_order_period(sql, period):
     return False
 
 
-def intent_violations(sql, question, state=None, *, city=None, settled=False):
+def intent_violations(sql, question, state=None, *, city=None, settled=False, unrestricted_status=False):
     failures = []
+    if unrestricted_status and re.search(
+        r'\bstatus["`\]]?\s*(?:[=!<>]|IS\b|(?:NOT\s+)?IN\s*\()', sql, re.IGNORECASE,
+    ):
+        failures.append("The order status filter was removed. Count all statuses, including cancelled and pending.")
     fields = state["fields"] if state else {}
     period = state.get("workbench_period") if state else None
     if period and not covers_order_period(sql, period):

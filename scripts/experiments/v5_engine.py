@@ -44,13 +44,16 @@ def resources(output, vllm_python, model_dir, embedding_dir):
 
 
 @contextmanager
-def engine(output, arm, model_dir, vllm_python, gpu_uuid, *, server_args=None, extra_env=None):
+def engine(output, arm, model_dir, vllm_python, gpu_uuid, *, server_args=None, extra_env=None,
+           shared_min_free_mib=None):
     before = snapshot("before")
     gpu = next(row for row in before["gpus"] if row["uuid"] == gpu_uuid)
-    if "RTX 4090" not in gpu["name"] or any(
-        process["gpu_uuid"] == gpu_uuid for process in before["processes"]
-    ):
+    occupied = any(process["gpu_uuid"] == gpu_uuid for process in before["processes"])
+    if "RTX 4090" not in gpu["name"] or (occupied and shared_min_free_mib is None):
         raise RuntimeError("The selected RTX 4090 must be free before starting each arm")
+    free_mib = int(gpu["total_mib"]) - int(gpu["used_mib"])
+    if shared_min_free_mib is not None and free_mib < shared_min_free_mib:
+        raise RuntimeError("The shared RTX 4090 no longer has the registered memory headroom")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
