@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from agentserve.agents.retail_followup import month_change
 from agentserve.agents.retail_sql import RETAIL_DATABASE
+from agentserve.agents.retail_topics import topic_reference
 from agentserve.agents.sql import SQLAgent
 from agentserve.application.execution import execution_snapshot
 from agentserve.application.order_workbench import DATABASE as ORDER_DATABASE
@@ -43,6 +44,13 @@ class TaskService:
             identity["retail_followup_sha256"] = {
                 path: sha256((root / path).read_bytes()).hexdigest()
                 for path in ("agents/retail_followup.py", "application/service.py", "storage/memory.py")
+            }
+        if agent.settings.retail_clarification:
+            identity["retail_clarification_sha256"] = {
+                path: sha256((root / path).read_bytes()).hexdigest()
+                for path in ("agents/retail_topics.py", "agents/retail_followup.py",
+                             "agents/sql.py", "application/service.py", "memory/runtime.py",
+                             "storage/memory.py")
             }
         if workbench:
             identity["workbench_implementation_sha256"] = sha256(
@@ -142,6 +150,9 @@ class TaskService:
                                 pass
                         elif self.agent.settings.retail_followup and task.database_id == RETAIL_DATABASE:
                             bounds = month_change(task.question) or month_change(task.question, explicit_source=True)
+                        if (bounds is None and self.agent.settings.retail_clarification
+                                and task.database_id == RETAIL_DATABASE and (reference := topic_reference(task.question))):
+                            bounds = reference.bounds
                         if bounds:
                             start, end = bounds
                             if end <= dataset.first_date.isoformat() or start > dataset.last_date.isoformat():
@@ -173,6 +184,10 @@ class TaskService:
                 if report.answer_source == "workbench":
                     if memory_timing is not None and not memory_timing.storage:
                         memory_timing.skipped = "workbench_direct"
+                elif pack and (prompt := (pack.plan or {}).get("retail_prompt")):
+                    report.answer_source = "workbench"
+                    report.answer = prompt["answer"]
+                    await emit("RETAIL_CLARIFICATION", {"options": len(prompt.get("pending", {}).get("options", []))})
                 elif task.mode == "knowledge":
                     stage = "knowledge"
                     if self.knowledge is None:

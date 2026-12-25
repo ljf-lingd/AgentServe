@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 import httpx
@@ -136,7 +137,7 @@ class PairedMetadataTrace(ModelTrace):
         return await super().handle_async_request(normalized)
 
 
-async def execute(settings, sessions, warmup, output, *, normalize_metadata=False):
+async def execute(settings, sessions, warmup, output, *, normalize_metadata=False, workload_window=None):
     transport = PairedMetadataTrace() if normalize_metadata else ModelTrace()
     app = create_app(settings, web_mode=WEB_MODE, model_transport=transport)
     rows = {}
@@ -176,8 +177,9 @@ async def execute(settings, sessions, warmup, output, *, normalize_metadata=Fals
             if not rows.pop("warmup")["correct"]:
                 raise RuntimeError("The common warmup did not match independent gold")
             transport.calls.clear()
-            for start in range(0, len(sessions), CONCURRENCY):
-                await asyncio.gather(*(conversation(s) for s in sessions[start:start + CONCURRENCY]))
+            async with workload_window if workload_window is not None else nullcontext():
+                for start in range(0, len(sessions), CONCURRENCY):
+                    await asyncio.gather(*(conversation(s) for s in sessions[start:start + CONCURRENCY]))
         finally:
             write_json(output / "tasks.json", rows)
             write_json(output / "model-http.json", transport.calls)

@@ -19,6 +19,8 @@ from agentserve.tools.sqlite import FUNCTION_PROFILES
 # These revisions leave the session planning protocol unchanged.
 # Pending tasks still compare the actual SQL agent fingerprint before resuming.
 _SESSION_COMPATIBLE_SQL_AGENT = {
+    "9a34b466b71c655e1d74f4dafe3785e4c5b62795215e8bafbb20a149323f04d6":
+        "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
     "68e66a0e950ac7f874948874f9158f359e7766f9f1a1f3b12d1bf523d7411330":
         "31dc7f292c934a2ebb3ceeb8f7fee8a0a4d8dd02c8c12da114c7f8d6a1d4f0af",
     "9cc8f8928572c4405385f4d24e78d21ed7fec54dae90a29144290d2455c8472d":
@@ -38,6 +40,8 @@ _SESSION_COMPATIBLE_SQL_AGENT = {
 # V9 observations and candidate views preserve the durable state and snapshot
 # formats. Pending tasks still compare the exact implementation and option.
 _SESSION_COMPATIBLE_MEMORY_SOURCE = {
+    "73242e74dee04723b2d957393605f5441ed1f7572b4279238c87a513de592666":
+        "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
     "4a27678b5e1d22fe4b1c1e9f68e0240638a00758d52e7e6287ee78610e7abd82":
         "1b3b652de6e076095dd6c008179acfa705e13db7cb7afdfa882b1cbdfe2fa95d",
     "82f781d582844052f37ad98a3c0035fda1f017865b2835d80714fdb02f32e14b":
