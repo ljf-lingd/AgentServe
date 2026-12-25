@@ -115,6 +115,7 @@ class Settings(BaseModel):
     metric: MetricSettings | None = None
     analysis_enabled: bool = False
     retail_followup: bool = Field(default=False, exclude_if=lambda value: not value)
+    retail_clarification: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("base_url")
     @classmethod

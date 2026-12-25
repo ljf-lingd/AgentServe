@@ -92,6 +92,36 @@ class MemoryRepository:
                 observation.update(recent_rows=len(rows), returned_json_bytes=len(rows[0]["sql"].encode()) if rows else 0)
             return dict(rows[0]) if rows else None
 
+    async def retail_topic_sources(self, task_id: str) -> list[dict]:
+        async with self.tasks.lock:
+            rows = await self.tasks.connection.execute_fetchall(
+                """SELECT p.task_id, p.turn_no, json_extract(p.report_json,'$.sql') AS sql,
+                          json_extract(p.report_json,'$.query_result.status')='ok'
+                          AND json_extract(p.report_json,'$.query_result.truncated')=0 AS verified
+                   FROM tasks cur JOIN tasks p ON cur.session_id=p.session_id AND p.turn_no<cur.turn_no
+                   AND json_extract(cur.input_json,'$.database_id')=json_extract(p.input_json,'$.database_id')
+                   WHERE cur.task_id=? AND p.status='COMPLETED'
+                   AND EXISTS (SELECT 1 FROM steps s WHERE s.task_id=p.task_id AND s.kind='sql'
+                               AND s.status='COMPLETED'
+                               AND json_extract(s.input_json,'$.sql')=json_extract(p.report_json,'$.sql'))
+                   ORDER BY p.turn_no DESC LIMIT 2""",
+                (task_id,),
+            )
+        return [dict(row) for row in reversed(rows)]
+
+    async def retail_pending(self, task_id: str) -> dict | None:
+        async with self.tasks.lock:
+            rows = await self.tasks.connection.execute_fetchall(
+                """SELECT json_extract(p.report_json,'$.memory_context.plan.retail_prompt.pending')
+                   FROM tasks cur JOIN tasks p ON p.session_id=cur.session_id AND p.turn_no=cur.turn_no-1
+                   AND json_extract(cur.input_json,'$.database_id')=json_extract(p.input_json,'$.database_id')
+                   WHERE cur.task_id=? AND p.status='COMPLETED'
+                   AND json_extract(p.report_json,'$.answer_source')='workbench'
+                   AND json_extract(p.report_json,'$.sql') IS NULL""",
+                (task_id,),
+            )
+        return json.loads(rows[0][0]) if rows and rows[0][0] is not None else None
+
     async def inputs(
         self, task_id: str, recent_turns: int, *, purpose="runtime", include_entries=True,
         named_version: tuple[str, str] | None = None,

@@ -22,7 +22,7 @@ ARMS = {"baseline": False, "candidate": True}
 DEVELOPMENT_FAMILIES = {"source_after_gap", "calendar_boundary", "explicit_country", "protected_shape"}
 
 
-def fingerprint(args, frozen, workload):
+def fingerprint(args, frozen, workload, *, manifest_name="workloads.json"):
     scripts = Path(__file__).parent
     paths = (*sorted((ROOT / "src/agentserve").rglob("*.py")), CONFIG,
              *(scripts / name for name in ("run_v101_retail.py", "run_v10_retail.py", "analyze_v10_retail.py",
@@ -32,7 +32,7 @@ def fingerprint(args, frozen, workload):
                                             "retail_history.py", "v101_retail_cases.py")))
     extension, = args.arctic_site.glob("arctic_inference/suffix_decoding/_C.cpython-311-*.so")
     return {"programs_sha256": {p.relative_to(ROOT).as_posix(): file_sha(p) for p in paths},
-            "workloads_sha256": file_sha(args.frozen / "workloads.json"), "cases_sha256": file_sha(workload),
+            "workloads_sha256": file_sha(args.frozen / manifest_name), "cases_sha256": file_sha(workload),
             "warmup_sha256": frozen["warmup_sha256"], "database_sha256": file_sha(args.database),
             "schema_sha256": file_sha(args.schema), "model": verify_model(args.model_dir),
             "environment": environment(args.vllm_python), "gpu_uuid": args.gpu_uuid,
@@ -85,7 +85,7 @@ def register(args):
     return plan, groups, read(warmup_path)
 
 
-def measure(args, plan, directory, sessions, warmup, arm):
+def measure(args, plan, directory, sessions, warmup, arm, *, workload_window=None):
     config = read(CONFIG)
     retail = config["databases"][DATABASE]
     retail.update(path=str(args.database), schema_path=str(args.schema))
@@ -100,8 +100,10 @@ def measure(args, plan, directory, sessions, warmup, arm):
     ) as endpoint:
         config["base_url"], config["memory"]["resources_url"] = endpoint, resource
         write_json(directory / "app.json", config)
+        capture = workload_window(endpoint, directory) if workload_window else None
         rows, trace = asyncio.run(execute(Settings.model_validate(config), sessions, warmup, directory,
-                                          normalize_metadata=plan["normalize_metadata"]))
+                                          normalize_metadata=plan["normalize_metadata"],
+                                          workload_window=capture))
     write_json(directory / "trace.json", trace)
     write_json(directory / "fields.json", inspect(rows))
     calls = read(directory / "model-http.json")

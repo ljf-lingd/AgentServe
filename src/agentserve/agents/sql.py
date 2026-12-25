@@ -160,6 +160,13 @@ class SQLAgent:
                 if metric_change:
                     unit = ("统计有 ID 的去重客户，单位为位。" if metric_change["measure"] == "buyers" else
                             "统计去重的销售发票，单位为笔。")
+                elif retail.get("metric"):
+                    label = "取消金额" if retail["metric"] == "cancel" else "销售额"
+                    unit = f"{label}单位为英镑（GBP）。"
+                    if result.rows == [[None]]:
+                        report.answer = scope + f"未查到符合条件的{label}记录。"
+                        report.answer_source = "tool_values"
+                        return
                 unit_note = scope + unit
             elif "integer cents" in database.context:
                 if style in {"evidence_v221", DIRECT_EVIDENCE_STYLE} and order_database:

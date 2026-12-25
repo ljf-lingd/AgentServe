@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from agentserve.agents.retail_followup import metric_change, month_change, monthly_count, monthly_sales
 from agentserve.agents.retail_sql import RETAIL_DATABASE
+from agentserve.agents.retail_topics import decide, topic_reference
 from agentserve.domain.models import AgentError
 from agentserve.memory.models import ContextPack, RetrievalPlan
 from agentserve.memory.policy import pack_context, parse_output, policy_for
@@ -101,8 +102,22 @@ class MemoryRuntime:
 
                 with phase("rule_parse"):
                     pack.plan = window_order_plan(task.question, inputs)
-        if (self.model.settings.retail_followup and task.database_id == RETAIL_DATABASE
-                and task.mode in {None, "sql"} and (pack.plan or {}).get("route") == "recent_window"):
+        retail = (task.database_id == RETAIL_DATABASE and task.mode in {None, "sql"}
+                  and (pack.plan or {}).get("route") == "recent_window")
+        decision = {}
+        if retail and self.model.settings.retail_clarification:
+            reference = topic_reference(task.question)
+            last = inputs["recent"][-1] if inputs["recent"] else None
+            pending = await store.retail_pending(report.task_id) if (
+                last and last["status"] == "COMPLETED" and last["answer"] and not last["sql"]
+            ) else None
+            sources = []
+            if reference and reference.bounds and (not pending or reference.latest or reference.pair):
+                if reference.latest or all(t["status"] == "COMPLETED" for t in inputs["recent"]):
+                    sources = await store.retail_topic_sources(report.task_id)
+            decision = decide(task.question, reference, sources, pending)
+            pack.plan.update(decision)
+        if retail and self.model.settings.retail_followup and not decision:
             source = next((turn for turn in reversed(inputs["recent"])
                            if turn["status"] == "COMPLETED" and turn["sql"]), None)
             if source is None and (bounds := month_change(task.question, explicit_source=True)):

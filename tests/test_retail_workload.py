@@ -34,6 +34,12 @@ RETAIL_SEED = (
     "AND country = 'Netherlands' AND is_cancellation = 0"
 )
 RETAIL_RESUME = "按最近一次成功查询的分析，统计期间换成 2011 年 11 月。"
+RETAIL_AMBIGUOUS = "前述两项里那一项改到 2011 年 11 月。"
+RETAIL_CANCEL = (
+    "SELECT ROUND(SUM(cancellation_gbp), 6) AS cancellation_gbp FROM retail_transactions "
+    "WHERE invoice_date >= '2011-10-01' AND invoice_date < '2011-11-01' "
+    "AND country = 'Denmark' AND is_cancellation=1"
+)
 ORIGIN = "http://127.0.0.1"
 
 
@@ -80,6 +86,164 @@ async def retail_submit(client, session_id, question):
     response = await client.post("/tasks", json={"database_id": RETAIL_DATABASE, "session_id": session_id,
                                                  "mode": "sql", "question": question})
     return response.raise_for_status().json()["task_id"]
+
+
+@pytest.mark.parametrize("choice", ["前一个。", "后一个。", "后一个，改成2011 年 10 月。"])
+async def test_retail_topic_outlives_application_restart(retail_followup_settings, choice):
+    settings = retail_followup_settings
+    settings.retail_clarification = True
+    with sqlite3.connect(settings.databases[RETAIL_DATABASE].path) as conn:
+        conn.execute(
+            """INSERT INTO retail_lines(source_sheet,source_row,invoice,stock_code,quantity,
+               invoice_date,unit_price_millionths,customer_id,country)
+               VALUES('test',3,'C7','sku',-5,'2011-10-05',1000000,'B','Denmark')"""
+        )
+    prompts = []
+
+    def model(request):
+        question = json.loads(request.content)["messages"][-1]["content"]
+        prompts.append(question)
+        sql = RETAIL_CANCEL if "丹麦" in question else RETAIL_SEED
+        return httpx.Response(200, json=completion(sql=sql))
+
+    app = retail_workbench(settings, model)
+    async with app.router.lifespan_context(app), retail_client(app) as client:
+        session = await retail_session(client)
+        first = await terminal(client, await retail_submit(client, session, "荷兰 2011 年 10 月销售额"))
+        second = await terminal(client, await retail_submit(client, session, "第二项单列丹麦的 2011 年 10 月取消金额"))
+        prompt_id = await retail_submit(client, session, RETAIL_AMBIGUOUS)
+        prompt = await terminal(client, prompt_id)
+        assert "① 荷兰的销售额" in prompt["report"]["answer"]
+        assert "② 丹麦的取消金额" in prompt["report"]["answer"]
+        assert prompt["report"]["query_result"] is None
+        assert not (await app.state.tasks.dispatcher.steps.history(prompt_id))["steps"]
+        source = await MemoryRepository(app.state.tasks.repository).last_successful_query(prompt_id)
+        assert source["task_id"] == second["task_id"] != first["task_id"]
+
+    app = retail_workbench(settings, model)
+    async with app.router.lifespan_context(app), retail_client(app) as client:
+        isolated = await terminal(client, await retail_submit(client, await retail_session(client), choice))
+        assert isolated["report"]["query_result"] is None
+        resumed = await terminal(client, await retail_submit(client, session, choice))
+        if choice.startswith("前"):
+            assert resumed["report"]["query_result"]["rows"] == [[7]]
+            assert resumed["report"]["retail_scope"]["source_turn"] == 1
+        elif "改成" in choice:
+            assert resumed["report"]["query_result"]["rows"] == [[5]]
+            assert resumed["report"]["retail_scope"] == {"source_turn": 2, "country": "Denmark", "month": "2011-10"}
+        else:
+            assert resumed["report"]["query_result"]["rows"] == [[None]]
+            assert "未查到符合条件的取消金额记录" in resumed["report"]["answer"]
+            assert resumed["report"]["retail_scope"]["source_turn"] == 2
+        stale = await terminal(client, await retail_submit(client, session, "前一个。"))
+        assert stale["report"]["query_result"] is None
+    assert len(prompts) == 2
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_retail_topic_frozen_choice_after_sql_interruption(retail_followup_settings, cancel):
+    settings = retail_followup_settings
+    settings.retail_clarification = True
+    selected = asyncio.Event()
+    paused = asyncio.Event()
+    requests = []
+
+    def model(request):
+        question = json.loads(request.content)["messages"][-1]["content"]
+        requests.append(question)
+        return httpx.Response(200, json=completion(sql=RETAIL_CANCEL if "丹麦" in question else RETAIL_SEED))
+
+    async def hook(stage, task_id, step_number, kind):
+        if selected.is_set() and (stage, step_number, kind) == ("after_execute", 0, "sql"):
+            paused.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise ProcessCrash()
+
+    app = retail_workbench(settings, model, hook)
+    async with app.router.lifespan_context(app), retail_client(app) as client:
+        session = await retail_session(client)
+        await terminal(client, await retail_submit(client, session, "荷兰 2011 年 10 月销售额"))
+        second = await terminal(client, await retail_submit(client, session, "丹麦 2011 年 10 月取消金额"))
+        await terminal(client, await retail_submit(client, session, RETAIL_AMBIGUOUS))
+        selected.set()
+        body = {"database_id": RETAIL_DATABASE, "session_id": session, "mode": "sql", "question": "前一个。"}
+        headers = {"Idempotency-Key": "same-choice"}
+        task = (await client.post("/tasks", json=body, headers=headers)).raise_for_status().json()
+        task_id = task["task_id"]
+        repeated = (await client.post("/tasks", json=body, headers=headers)).raise_for_status().json()
+        assert repeated["task_id"] == task_id
+        async with asyncio.timeout(5):
+            await paused.wait()
+        if cancel:
+            stopped = (await client.post(f"/tasks/{task_id}/cancel")).raise_for_status().json()
+            assert stopped["status"] == "CANCELLED"
+
+    app = retail_workbench(settings, model)
+    async with app.router.lifespan_context(app), retail_client(app) as client:
+        chosen = await terminal(client, task_id)
+        if cancel:
+            assert chosen["status"] == "CANCELLED"
+            unrelated_id = await retail_submit(client, session, "前一个。")
+            unrelated = await terminal(client, unrelated_id)
+            assert unrelated["report"]["query_result"] is None
+            retained = await MemoryRepository(app.state.tasks.repository).last_successful_query(unrelated_id)
+            assert retained["task_id"] == second["task_id"]
+        else:
+            assert chosen["report"]["query_result"]["rows"] == [[7]]
+            assert chosen["report"]["retail_scope"]["source_turn"] == 1
+            steps = await app.state.tasks.dispatcher.steps.history(task_id)
+            assert [attempt["status"] for attempt in steps["attempts"]] == ["INTERRUPTED", "COMPLETED"]
+            events = await app.state.tasks.repository.events(task_id)
+            assert any(event["type"] == "MEMORY_CONTEXT_REUSED" for event in events)
+    assert len(requests) == 2
+
+
+async def test_retail_paired_runner_counts_different_closed_loop_lengths(
+    retail_followup_settings, tmp_path, monkeypatch,
+):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/experiments"))
+    from run_v102_retail import compare, execute
+    from v102_retail_cases import CANCEL, SALES, clarify, goal, query, scope
+
+    settings = retail_followup_settings
+    first_scope = scope("荷兰", "2011-10", SALES)
+    second_scope = scope("丹麦", "2011-10", CANCEL)
+    first = query(first_scope, "荷兰 2011 年 10 月销售额") | {"expected": [[3]]}
+    second = query(second_scope, "丹麦 2011 年 10 月取消金额") | {"expected": [[None]]}
+    target = clarify(RETAIL_AMBIGUOUS, [first_scope, second_scope], 1, "2011-11")
+    target["followup"]["expected"] = [[7]]
+    pair = goal("test-goal", "two_topics", [first, second], target, ["test"])
+    warmup = goal("warmup", "warmup", [], first, ["test"])
+
+    class Trace(httpx.MockTransport):
+        def __init__(self):
+            self.calls = []
+            super().__init__(self.reply)
+
+        def reply(self, request):
+            question = json.loads(request.content)["messages"][-1]["content"]
+            payload = completion(sql=RETAIL_CANCEL if "丹麦" in question else RETAIL_SEED)
+            payload["id"] = f"mock-{len(self.calls)}"
+            payload["usage"] = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            self.calls.append({"request_id": payload["id"], "usage": payload["usage"],
+                               "sam_enabled": False, "http_seconds": 0})
+            return httpx.Response(200, json=payload)
+
+    outputs = {}
+    for arm, enabled in (("baseline", False), ("candidate", True)):
+        settings.retail_clarification = enabled
+        directory = tmp_path / arm
+        directory.mkdir()
+        settings.state_database = directory / "tasks.sqlite"
+        outputs[arm], receipt = await execute(
+            settings, [pair], warmup, directory, transport=Trace(),
+            resource_transport=httpx.MockTransport(resources),
+        )
+        assert receipt["turns"] == (4 if enabled else 3)
+        assert receipt["requests"] == receipt["linked_requests"] == (2 if enabled else 3)
+        assert receipt["tokens_per"]["goal"] == (24 if enabled else None)
+    assert compare(outputs)["automatic_quality_gate"]
 
 
 @pytest.mark.parametrize("foreign_scope", [" OR country = 'France'", " AND customer_id IS NOT NULL", " GROUP BY country"])
